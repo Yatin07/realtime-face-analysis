@@ -27,6 +27,7 @@ function Home() {
   const isLiveModeRef = useRef(false);
   const lastFaceDetectedRef = useRef(false);
   const lastLiveErrorAtRef = useRef(0);
+  const lastDetectTimestampRef = useRef(0);
   const objectUrlRef = useRef(null);
   const activeAbortControllerRef = useRef(null);
   const scanSessionRef = useRef(0);
@@ -89,11 +90,13 @@ function Home() {
   useEffect(() => {
     const initializeFaceDetector = async () => {
       try {
-        // Dynamically import the MediaPipe ES Module straight from the CDN!
-        const { FilesetResolver, FaceDetector } = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.js");
+        // Dynamically import the MediaPipe ES Module (.mjs) straight from the CDN
+        const { FilesetResolver, FaceDetector } = await import(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs"
+        );
 
         const vision = await FilesetResolver.forVisionTasks(
-          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm"
         );
         faceDetectorRef.current = await FaceDetector.createFromOptions(vision, {
           baseOptions: {
@@ -247,44 +250,51 @@ function Home() {
 
       // --- THE FAST LOOP: In-Browser Drawing ---
       const renderLoop = () => {
-        if (webcamRef.current && webcamRef.current.video && faceDetectorRef.current && canvasRef.current) {
-          const video = webcamRef.current.video;
-          if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
-            lastVideoTime = video.currentTime;
-
+        try {
+          if (webcamRef.current && webcamRef.current.video && faceDetectorRef.current && canvasRef.current) {
+            const video = webcamRef.current.video;
             const natW = video.videoWidth;
             const natH = video.videoHeight;
 
-            if (canvasRef.current.width !== natW || canvasRef.current.height !== natH) {
-              canvasRef.current.width = natW;
-              canvasRef.current.height = natH;
-            }
+            if (video.readyState >= 2 && natW > 0 && natH > 0 && video.currentTime !== lastVideoTime) {
+              lastVideoTime = video.currentTime;
 
-            const detections = faceDetectorRef.current.detectForVideo(video, performance.now());
-            const ctx = canvasRef.current.getContext("2d");
-            ctx.clearRect(0, 0, natW, natH);
+              if (canvasRef.current.width !== natW || canvasRef.current.height !== natH) {
+                canvasRef.current.width = natW;
+                canvasRef.current.height = natH;
+              }
 
-            const hasFace = Boolean(detections && detections.detections && detections.detections.length > 0);
-            if (hasFace !== lastFaceDetectedRef.current) {
-              lastFaceDetectedRef.current = hasFace;
-              setIsFaceDetected(hasFace);
-            }
+              const timestamp = Math.max(Math.floor(performance.now()), lastDetectTimestampRef.current + 1);
+              lastDetectTimestampRef.current = timestamp;
 
-            if (!hasFace) {
-              ctx.font = "13px monospace";
-              ctx.fillStyle = "#D97757";
-              ctx.fillText("no face detected", 12, 24);
-            } else {
-              const bbox = detections.detections[0].boundingBox;
+              const detections = faceDetectorRef.current.detectForVideo(video, timestamp);
+              const ctx = canvasRef.current.getContext("2d");
+              ctx.clearRect(0, 0, natW, natH);
 
-              // Flip X to account for the CSS scaleX(-1) on the video element.
-              const flippedX = natW - bbox.originX - bbox.width;
+              const hasFace = Boolean(detections && detections.detections && detections.detections.length > 0);
+              if (hasFace !== lastFaceDetectedRef.current) {
+                lastFaceDetectedRef.current = hasFace;
+                setIsFaceDetected(hasFace);
+              }
 
-              ctx.strokeStyle = "#9FE870";
-              ctx.lineWidth = 3;
-              ctx.strokeRect(flippedX, bbox.originY, bbox.width, bbox.height);
+              if (!hasFace) {
+                ctx.font = "13px monospace";
+                ctx.fillStyle = "#D97757";
+                ctx.fillText("no face detected", 12, 24);
+              } else {
+                const bbox = detections.detections[0].boundingBox;
+
+                // Flip X to account for the CSS scaleX(-1) on the video element.
+                const flippedX = natW - bbox.originX - bbox.width;
+
+                ctx.strokeStyle = "#9FE870";
+                ctx.lineWidth = 3;
+                ctx.strokeRect(flippedX, bbox.originY, bbox.width, bbox.height);
+              }
             }
           }
+        } catch (err) {
+          console.warn("Live face detection frame skipped:", err);
         }
         requestRef.current = requestAnimationFrame(renderLoop);
       };
@@ -390,11 +400,11 @@ function Home() {
             <div className="flex flex-col items-center bg-[#11120F] border border-[#2A2B27] rounded-xl overflow-hidden shadow-2xl relative w-full h-full">
 
               {/* Floating Status Text OVER the webcam */}
-              <div className={`absolute top-4 left-4 z-10 flex items-center space-x-2 font-mono text-xs font-semibold ${isFaceDetected ? 'text-theme-lime' : 'text-theme-rust'}`}>
+              <div className={`absolute top-4 left-4 z-20 flex items-center space-x-2 font-mono text-xs font-semibold ${isFaceDetected ? 'text-theme-lime' : 'text-theme-rust'}`}>
                 <div className={`w-1.5 h-1.5 rounded-full animate-pulse ${isFaceDetected ? 'bg-theme-lime' : 'bg-theme-rust'}`}></div>
                 <span>{isFaceDetected ? "face detected" : "scanning for face..."}</span>
               </div>
-              <div className="absolute top-4 right-4 z-10 text-theme-lime font-mono text-xs font-semibold">
+              <div className="absolute top-4 right-4 z-20 text-theme-lime font-mono text-xs font-semibold">
                 crop +35%/+25%
               </div>
 
@@ -412,7 +422,7 @@ function Home() {
                   />
                   <canvas
                     ref={canvasRef}
-                    className="absolute top-0 left-0 w-full h-full pointer-events-none"
+                    className="absolute top-0 left-0 z-10 w-full h-full pointer-events-none"
                   />
                 </div>
               </div>

@@ -15,13 +15,13 @@ function About() {
                         <span>1. The Frontend Dual-Loop Pipeline</span>
                     </h3>
                     <p className="text-gray-400 text-sm leading-relaxed mb-4">
-                        To achieve a "live" feel without crashing the browser or spamming the server, this application completely decouples the UI rendering from the heavy AI inference.
+                        To achieve a &quot;live&quot; feel without crashing the browser or spamming the server, this application completely decouples the UI rendering from the heavy AI inference.
                     </p>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div className="bg-[#0A0B09] border border-[#2A2B27] p-4 rounded-lg">
                             <h4 className="text-theme-lime font-mono text-sm font-bold mb-2">The Fast Loop (Client-Side Render)</h4>
                             <p className="text-gray-400 text-xs">
-                                Runs entirely inside your browser using WebAssembly and Google's <strong>MediaPipe</strong>. It accesses the webcam and uses `requestAnimationFrame` to track faces and draw the green bounding box locally. The exact framerate is bound by your device's hardware and browser performance, ensuring the tracking feels responsive without waiting on network requests.
+                                Runs entirely inside your browser using WebAssembly and Google&apos;s <strong>MediaPipe</strong>. It accesses the webcam and uses `requestAnimationFrame` to track faces and draw the green bounding box locally. The exact framerate is bound by your device&apos;s hardware and browser performance, ensuring the tracking feels responsive without waiting on network requests.
                             </p>
                         </div>
                         <div className="bg-[#0A0B09] border border-[#2A2B27] p-4 rounded-lg">
@@ -66,7 +66,7 @@ function About() {
                 <section>
                     <h3 className="text-xl font-semibold text-white mb-3">4. Training Data & Limitations</h3>
                     <p className="text-gray-400 text-sm leading-relaxed">
-                        The neural network was trained from scratch using the <strong>CelebA Dataset</strong> (200,000+ celebrity images). Because of the aggressive facial cropping used to improve general accuracy, features outside the immediate face (like <i>Neckties</i> or <i>Necklaces</i>) are often cut out, leading to unpredictable results for those specific traits. Additionally, predictions inherit the subjective biases of the original dataset labelers (e.g., subjective tags like "Attractive" or "Young").
+                        The neural network was trained from scratch using the <strong>CelebA Dataset</strong> (200,000+ celebrity images). Because of the aggressive facial cropping used to improve general accuracy, features outside the immediate face (like <i>Neckties</i> or <i>Necklaces</i>) are often cut out, leading to unpredictable results for those specific traits. Additionally, predictions inherit the subjective biases of the original dataset labelers (e.g., subjective tags like &quot;Attractive&quot; or &quot;Young&quot;).
                     </p>
                 </section>
             </div>

@@ -1,15 +1,17 @@
 import io
+import os
+import threading
+import time
+from pathlib import Path
+
+import mediapipe as mp
+import numpy as np
 import torch
 import torch.nn as nn
-from PIL import Image
-import numpy as np
-from fastapi import FastAPI, UploadFile, File
-from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
-import time  # NEW: Import Python's built-in time tracker
-
-# ... rest of your imports
-import mediapipe as mp            # NEW: Google's Face Detector
+from fastapi import FastAPI, File, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 
 # ==========================================
@@ -66,22 +68,26 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "https://realtime-face-analysis.vercel.app",
-        "http://localhost:5173"
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
     ],
+    allow_origin_regex=r"https://realtime-face-analysis.*\.vercel\.app",
     allow_credentials=True,
-    allow_methods=["*"], 
-    allow_headers=["*"], 
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # Detect CPU or GPU
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f"Loading Model to {device}...")
 
-# Load Model
+# Load Model relative to this file so running from any CWD works
+BASE_DIR = Path(__file__).resolve().parent
 model = SimpleCNN(num_classes=40).to(device)
-model_path = "best_model_gpu.pth"
-model.load_state_dict(torch.load(model_path, map_location=device))
-model.eval() # Set to evaluation mode!
+model_path = BASE_DIR / "best_model_gpu.pth"
+model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+model.eval()  # Set to evaluation mode!
 print("Model Loaded Successfully!")
 
 # ==========================================
@@ -91,124 +97,123 @@ print("Loading MediaPipe Face Detector...")
 mp_face_detection = mp.solutions.face_detection
 # min_detection_confidence=0.5 means it must be 50% sure it sees a face
 face_detector = mp_face_detection.FaceDetection(model_selection=0, min_detection_confidence=0.5)
+face_detector_lock = threading.Lock()
 
 
 # ==========================================
-# 3. PREDICT ENDPOINT
+# 3. HEALTH & PREDICT ENDPOINTS
 # ==========================================
 
-@app.get("/health")
-async def health_check():
-    return {"status": "ok", "model": "loaded"}
+@app.api_route("/", methods=["GET", "HEAD"])
+def root():
+    return {"status": "ok", "service": "realtime-face-analysis-api"}
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health_check():
+    return {"status": "ok", "model": "loaded", "device": str(device)}
+
 
 @app.post("/analyze")
-async def analyze_face(file: UploadFile = File(...)):
+def analyze_face(file: UploadFile = File(...)):
     # Read the raw image bytes sent from React
-    image_bytes = await file.read()
-    
-    # 1. Open the image using Pillow (PIL)
-    img = Image.open(io.BytesIO(image_bytes)).convert('RGB')
-        
-    # ==========================================
-    # NEW: AI PIPELINE STEP 1 - FACE DETECTION
-    # ==========================================
-    # Convert PIL Image to a Numpy Array for MediaPipe
-    img_np = np.array(img)
-    
-    # Run the ultra-fast face detector
-    results_mp = face_detector.process(img_np)
-    
-    box = None  # NEW: Initialize an empty box
+    image_bytes = file.file.read()
+    if not image_bytes:
+        return {"error": "Empty file uploaded. Please select a valid image."}
 
-    # If it found a face, let's crop it dynamically!
+    # 1. Open the image using Pillow (PIL) and normalize EXIF orientation
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as raw_img:
+            img = ImageOps.exif_transpose(raw_img).convert('RGB')
+    except (UnidentifiedImageError, OSError):
+        return {"error": "Invalid image file. Please upload a valid JPG or PNG image."}
+
+    # ==========================================
+    # AI PIPELINE STEP 1 - FACE DETECTION
+    # ==========================================
+    img_np = np.array(img)
+
+    # MediaPipe FaceDetection is not guaranteed thread-safe across concurrent requests
+    with face_detector_lock:
+        results_mp = face_detector.process(img_np)
+
     if not results_mp.detections:
         return {"error": "No face detected. Please ensure a face is visible."}
-        
 
+    # Get the first face it found
+    detection = results_mp.detections[0]
+    bboxC = detection.location_data.relative_bounding_box
+    img_height, img_width, _ = img_np.shape
 
-    if results_mp.detections:
-        # Get the first face it found
-        detection = results_mp.detections[0]
-        bboxC = detection.location_data.relative_bounding_box
-        img_height, img_width, _ = img_np.shape
-        
-        # Calculate the exact pixel coordinates of the tight box
-        x = int(bboxC.xmin * img_width)
-        y = int(bboxC.ymin * img_height)
-        w = int(bboxC.width * img_width)
-        h = int(bboxC.height * img_height)
-        
-        # Calculate our dynamic margins (to include hair, hats, and double chins!)
-        margin_x = int(w * 0.25)       # 25% on Left and Right
-        margin_top = int(h * 0.35)     # 35% on Top (Hair)
-        margin_bottom = int(h * 0.25)  # 25% on Bottom (Neck)
-                # Apply the margins safely (making sure we don't crop outside the image border)
-        x_new = max(0, x - margin_x)
-        y_new = max(0, y - margin_top)
-        w_new = min(img_width - x_new, w + margin_x * 2)
-        h_new = min(img_height - y_new, h + margin_top + margin_bottom)
-        
-        # PREVENT CRASH IF CROP IS INVALID (e.g. face is halfway off screen)
-        if w_new <= 0 or h_new <= 0:
-            return {"error": "Face too close to edge. Please center your face."}
-            
-        
-        # NEW: Save coordinates to send to React
-        box = {
-            "x": x_new,
-            "y": y_new,
-            "w": w_new,
-            "h": h_new,
-            "original_w": img_width,
-            "original_h": img_height
-        }
-        
-        # Actually perform the crop on the original image!
-        img = img.crop((x_new, y_new, x_new + w_new, y_new + h_new))
+    # Calculate the exact pixel coordinates of the tight box
+    x = int(bboxC.xmin * img_width)
+    y = int(bboxC.ymin * img_height)
+    w = int(bboxC.width * img_width)
+    h = int(bboxC.height * img_height)
 
+    # Calculate dynamic margins (to include hair, hats, and double chins)
+    margin_x = int(w * 0.25)       # 25% on Left and Right
+    margin_top = int(h * 0.35)     # 35% on Top (Hair)
+    margin_bottom = int(h * 0.25)  # 25% on Bottom (Neck)
+
+    # Apply the margins safely (making sure we don't crop outside the image border)
+    x_new = max(0, x - margin_x)
+    y_new = max(0, y - margin_top)
+    w_new = min(img_width - x_new, w + margin_x * 2)
+    h_new = min(img_height - y_new, h + margin_top + margin_bottom)
+
+    # PREVENT CRASH IF CROP IS INVALID (e.g. face is halfway off screen)
+    if w_new <= 0 or h_new <= 0:
+        return {"error": "Face too close to edge. Please center your face."}
+
+    box = {
+        "x": x_new,
+        "y": y_new,
+        "w": w_new,
+        "h": h_new,
+        "original_w": img_width,
+        "original_h": img_height
+    }
+
+    # Actually perform the crop on the original image!
+    img = img.crop((x_new, y_new, x_new + w_new, y_new + h_new))
 
     # ==========================================
     # AI PIPELINE STEP 2 - CNN PREDICTION
     # ==========================================
-    # Now that 'img' is perfectly cropped, we pass it to PyTorch just like before!
     img_resized = img.resize((160, 160), Image.BILINEAR)
     arr = np.array(img_resized, dtype=np.float32) / 255.0
-    tensor = torch.from_numpy(arr).permute(2, 0, 1) # Change shape to [Channels, H, W]
-    tensor = (tensor - 0.5) / 0.5 # Normalize to [-1, 1]
-    tensor = tensor.unsqueeze(0).to(device) # Add batch dimension
-    
-    # Start the stopwatch!
+    tensor = torch.from_numpy(arr).permute(2, 0, 1)  # [Channels, H, W]
+    tensor = (tensor - 0.5) / 0.5  # Normalize to [-1, 1]
+    tensor = tensor.unsqueeze(0).to(device)  # Add batch dimension
+
     start_time = time.time()
-    
-    # Run the model!
+
     with torch.no_grad():
         outputs = model(tensor)
 
-    # 4. Convert raw math outputs into percentages using Sigmoid
+    # Convert raw math outputs into percentages using Sigmoid
     probs = torch.sigmoid(outputs).float().cpu().numpy()[0]
-    
-    # 5. Create the clean list of results
+
     results = []
     for i, attr in enumerate(ATTRIBUTE_NAMES):
         results.append({
             "name": attr.replace('_', ' '),
             "confidence": round(float(probs[i]) * 100, 1)
         })
-        
+
     results_sorted = sorted(results, key=lambda x: x['confidence'], reverse=True)
-    
-    # 6. Format the final response
+
     end_time = time.time()
     inference_ms = round((end_time - start_time) * 1000)
-    
+
     return {
         "results": results_sorted,
         "inference_time": f"{inference_ms} ms",
-        "box": box  # NEW: Send it back to React!
+        "box": box
     }
 
 
-
-
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)

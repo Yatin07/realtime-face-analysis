@@ -14,19 +14,41 @@ function Home() {
 
   // Track if we are in "Live Scanner" mode
   const [isLiveMode, setIsLiveMode] = useState(false);
+  const [isFaceDetected, setIsFaceDetected] = useState(false);
   // State to toggle showing all 40 attributes or just the confident ones
   const [showAllAttributes, setShowAllAttributes] = useState(false);
   const canvasRef = useRef(null);
   const faceDetectorRef = useRef(null);
-  const requestRef = useRef(null); // Keeps track of our 60FPS animation loop
+  const requestRef = useRef(null); // Keeps track of our animation loop
 
   const webcamRef = useRef(null);
   const liveIntervalRef = useRef(null); // Keeps track of our timer
+  const isLiveRequestInFlightRef = useRef(false);
+  const isLiveModeRef = useRef(false);
+  const lastFaceDetectedRef = useRef(false);
+  const lastLiveErrorAtRef = useRef(0);
+  const objectUrlRef = useRef(null);
+
+  useEffect(() => {
+    isLiveModeRef.current = isLiveMode;
+  }, [isLiveMode]);
+
+  useEffect(() => {
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
+    };
+  }, []);
 
   const handleImageUpload = (event) => {
     const file = event.target.files[0];
     if (file) {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
       const imageUrl = URL.createObjectURL(file);
+      objectUrlRef.current = imageUrl;
       setImagePreview(imageUrl);
       setSelectedFile(file);
       setResults(null);
@@ -74,7 +96,8 @@ function Home() {
 
 
   const capturePhoto = useCallback(() => {
-    const imageSrc = webcamRef.current.getScreenshot();
+    const imageSrc = webcamRef.current?.getScreenshot();
+    if (!imageSrc) return;
 
     // Create an image element to mirror it horizontally
     // so it matches what the user sees in the mirrored webcam feed
@@ -92,6 +115,10 @@ function Home() {
 
       const mirroredSrc = canvas.toDataURL("image/jpeg");
 
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
       setImagePreview(mirroredSrc);
       const file = base64ToFile(mirroredSrc, 'webcam_photo.jpg');
       setSelectedFile(file);
@@ -101,6 +128,16 @@ function Home() {
     };
     img.src = imageSrc;
   }, [webcamRef]);
+
+  const getAnalyzeErrorMessage = (error) => {
+    if (error.response?.data?.error) {
+      return error.response.data.error;
+    }
+    if (error.response) {
+      return `Server returned an error (${error.response.status}). Please try again.`;
+    }
+    return "Backend is waking up or unreachable. Please wait ~30-60 seconds and try again.";
+  };
 
   // Standard Manual Analysis (For Uploads / Single Photos)
   const handleAnalyze = async () => {
@@ -113,19 +150,23 @@ function Home() {
     try {
       const response = await axios.post(`${API_URL}/analyze`, formData, {
         headers: { "Content-Type": "multipart/form-data" },
-        timeout: 60000,
+        timeout: 90000,
       });
       setResults(response.data);
     } catch (error) {
       console.error("Error analyzing:", error);
-      setResults({ error: "Backend is waking up. Please wait 30 seconds and try again." });
+      setResults({ error: getAnalyzeErrorMessage(error) });
     } finally {
       setIsAnalyzing(false);
     }
   };
 
   // Silent Analysis function for the Live Loop
-  const performLiveAnalysis = async (imageSrc) => {
+  const performLiveAnalysis = useCallback(async (imageSrc) => {
+    if (isLiveRequestInFlightRef.current) return;
+    if (Date.now() - lastLiveErrorAtRef.current < 4000) return;
+
+    isLiveRequestInFlightRef.current = true;
     const file = base64ToFile(imageSrc, 'live_frame.jpg');
     const formData = new FormData();
     formData.append("file", file);
@@ -133,15 +174,21 @@ function Home() {
     try {
       const response = await axios.post(`${API_URL}/analyze`, formData, {
         headers: { "Content-Type": "multipart/form-data" },
-        timeout: 60000,
+        timeout: 90000,
       });
-      setResults(response.data);
+      if (isLiveModeRef.current) {
+        setResults(response.data);
+      }
     } catch (error) {
       console.error("Live analysis failed:", error);
-      setResults({ error: "Backend is waking up. Please wait 30 seconds and try again." });
-      setIsLiveMode(false); // Stop if the server crashes
+      lastLiveErrorAtRef.current = Date.now();
+      if (isLiveModeRef.current) {
+        setResults({ error: getAnalyzeErrorMessage(error) });
+      }
+    } finally {
+      isLiveRequestInFlightRef.current = false;
     }
-  };
+  }, []);
 
   // The React Loop Engine!
   useEffect(() => {
@@ -149,7 +196,7 @@ function Home() {
       console.log("Starting Live Scanner...");
       let lastVideoTime = -1;
 
-      // --- THE FAST LOOP (60 FPS): In-Browser Drawing ---
+      // --- THE FAST LOOP: In-Browser Drawing ---
       const renderLoop = () => {
         if (webcamRef.current && webcamRef.current.video && faceDetectorRef.current && canvasRef.current) {
           const video = webcamRef.current.video;
@@ -159,8 +206,6 @@ function Home() {
             const natW = video.videoWidth;
             const natH = video.videoHeight;
 
-            // Since the canvas perfectly hugs the video natively via CSS (w-full h-auto),
-            // we just set the internal canvas resolution to exactly match the native video resolution.
             if (canvasRef.current.width !== natW || canvasRef.current.height !== natH) {
               canvasRef.current.width = natW;
               canvasRef.current.height = natH;
@@ -170,14 +215,19 @@ function Home() {
             const ctx = canvasRef.current.getContext("2d");
             ctx.clearRect(0, 0, natW, natH);
 
-            if (!detections || !detections.detections || detections.detections.length === 0) {
+            const hasFace = Boolean(detections && detections.detections && detections.detections.length > 0);
+            if (hasFace !== lastFaceDetectedRef.current) {
+              lastFaceDetectedRef.current = hasFace;
+              setIsFaceDetected(hasFace);
+            }
+
+            if (!hasFace) {
               ctx.font = "13px monospace";
               ctx.fillStyle = "#D97757";
               ctx.fillText("no face detected", 12, 24);
             } else {
               const bbox = detections.detections[0].boundingBox;
 
-              // No scaling math needed! Canvas and Video share the exact same internal coordinate system.
               // Flip X to account for the CSS scaleX(-1) on the video element.
               const flippedX = natW - bbox.originX - bbox.width;
 
@@ -195,18 +245,20 @@ function Home() {
 
       // --- THE SLOW LOOP (1.5 Seconds): Python CNN Inference ---
       liveIntervalRef.current = setInterval(() => {
-        if (webcamRef.current) {
+        if (webcamRef.current && !isLiveRequestInFlightRef.current) {
           const imageSrc = webcamRef.current.getScreenshot();
           if (imageSrc) {
             performLiveAnalysis(imageSrc);
           }
         }
-      }, 1500); // Changed from 500ms to 1500ms so we don't spam the server
+      }, 1500);
 
     } else {
       // Stop all loops if Live Mode is turned off
       if (liveIntervalRef.current) clearInterval(liveIntervalRef.current);
       if (requestRef.current) cancelAnimationFrame(requestRef.current);
+      lastFaceDetectedRef.current = false;
+      setIsFaceDetected(false);
       // Clear the canvas
       if (canvasRef.current) {
         const ctx = canvasRef.current.getContext("2d");
@@ -218,7 +270,7 @@ function Home() {
       if (liveIntervalRef.current) clearInterval(liveIntervalRef.current);
       if (requestRef.current) cancelAnimationFrame(requestRef.current);
     }
-  }, [isLiveMode]);
+  }, [isLiveMode, performLiveAnalysis]);
 
   return (
     <div className="flex flex-col items-center p-10 font-sans">
@@ -229,8 +281,8 @@ function Home() {
       </div>
 
       {/* Upload Controls Panel */}
-      <div className="bg-[#11120F] p-6 rounded-xl border border-[#2A2B27] flex justify-between items-center mb-8 w-full max-w-5xl shadow-2xl">
-        <div className="flex space-x-4">
+      <div className="bg-[#11120F] p-4 sm:p-6 rounded-xl border border-[#2A2B27] flex flex-wrap gap-4 justify-between items-center mb-8 w-full max-w-5xl shadow-2xl">
+        <div className="flex flex-wrap gap-3">
           <label className="bg-theme-lime text-[#11120F] hover:bg-[#8ade5e] px-5 py-2.5 rounded-md cursor-pointer transition font-semibold flex items-center space-x-2 text-sm">
             <Upload size={18} />
             <span>Upload image</span>
@@ -249,7 +301,7 @@ function Home() {
             <span>{isWebcamActive ? "Close camera" : "Open camera"}</span>
           </button>
 
-          {/* NEW: Bring back the Snap Photo feature when camera is open */}
+          {/* Snap Photo feature when camera is open */}
           {isWebcamActive && (
             <button onClick={capturePhoto} className="bg-white text-black hover:bg-gray-200 px-5 py-2.5 rounded-md transition font-semibold flex items-center space-x-2 text-sm">
               <Camera size={18} />
@@ -262,18 +314,18 @@ function Home() {
         </div>
       </div>
 
-      <div className="flex flex-row space-x-6 w-full max-w-5xl justify-center items-stretch h-[480px]">
+      <div className="flex flex-col lg:flex-row gap-6 w-full max-w-5xl justify-center items-stretch lg:h-[480px]">
 
-        {/* Left Side: Camera Box */}
-        <div className="flex flex-col items-center w-1/2 h-full">
+        {/* Left Side: Camera / Image Box */}
+        <div className="flex flex-col items-center w-full lg:w-1/2 min-h-[360px] lg:h-full">
 
           {isWebcamActive && (
             <div className="flex flex-col items-center bg-[#11120F] border border-[#2A2B27] rounded-xl overflow-hidden shadow-2xl relative w-full h-full">
 
               {/* Floating Status Text OVER the webcam */}
-              <div className="absolute top-4 left-4 z-10 flex items-center space-x-2 text-theme-lime font-mono text-xs font-semibold">
-                <div className="w-1.5 h-1.5 rounded-full bg-theme-lime animate-pulse"></div>
-                <span>face detected</span>
+              <div className={`absolute top-4 left-4 z-10 flex items-center space-x-2 font-mono text-xs font-semibold ${isFaceDetected ? 'text-theme-lime' : 'text-theme-rust'}`}>
+                <div className={`w-1.5 h-1.5 rounded-full animate-pulse ${isFaceDetected ? 'bg-theme-lime' : 'bg-theme-rust'}`}></div>
+                <span>{isFaceDetected ? "face detected" : "scanning for face..."}</span>
               </div>
               <div className="absolute top-4 right-4 z-10 text-theme-lime font-mono text-xs font-semibold">
                 crop +35%/+25%
@@ -299,46 +351,62 @@ function Home() {
 
               {/* Bottom Info Strip */}
               <div className="w-full bg-[#0A0B09] px-4 py-3 border-t border-[#2A2B27] flex justify-between items-center absolute bottom-0 z-10">
-                <span className="text-gray-500 font-mono text-xs">inference 42ms • 160x160 tensor</span>
+                <span className="text-gray-500 font-mono text-xs">
+                  {results && results.inference_time
+                    ? `inference ${results.inference_time} • 160x160 tensor`
+                    : "awaiting inference • 160x160 tensor"}
+                </span>
               </div>
             </div>
           )}
           {imagePreview && !isWebcamActive && (
-            <div className="flex flex-col items-center bg-[#11120F] border border-[#2A2B27] rounded-xl overflow-hidden shadow-2xl w-full h-full p-4 relative justify-center">
-              {/* NEW: inline-block wrapper that shrink-fits to the image's natural aspect ratio */}
-              <div className="relative rounded-lg overflow-hidden w-full max-h-full">
-                {/* Image is w-full h-auto so it dictates the container's height without letterboxing */}
-                <img src={imagePreview} alt="Target face" className="w-full h-auto block rounded-lg" />
+            <div className="flex flex-col items-center justify-between bg-[#11120F] border border-[#2A2B27] rounded-xl overflow-hidden shadow-2xl w-full h-full p-4 gap-3">
+              {/* inline-block wrapper shrink-fits to the rendered image's exact dimensions */}
+              <div className="flex-grow w-full flex items-center justify-center min-h-0">
+                <div className="relative inline-block rounded-lg">
+                  <img
+                    src={imagePreview}
+                    alt="Target face"
+                    className="max-h-[370px] w-auto max-w-full block rounded-lg"
+                  />
 
-                {/* NEW: Draw the bounding box if the backend found a face! */}
-                {results && results.box && (
-                  <div
-                    className="absolute border-2 border-theme-lime rounded-[12px] shadow-[0_0_15px_rgba(159,232,112,0.3)] transition-all duration-300 pointer-events-none"
-                    style={{
-                      left: `${(results.box.x / results.box.original_w) * 100}%`,
-                      top: `${(results.box.y / results.box.original_h) * 100}%`,
-                      width: `${(results.box.w / results.box.original_w) * 100}%`,
-                      height: `${(results.box.h / results.box.original_h) * 100}%`,
-                    }}
-                  >
-                    {/* Small status strip in the corner of the box */}
-                    <span className="absolute -top-6 left-0 text-theme-lime font-mono text-xs whitespace-nowrap px-1.5 py-0.5 font-semibold">
-                      • face detected
-                    </span>
-                  </div>
-                )}
+                  {/* Draw the bounding box if the backend found a face */}
+                  {results && results.box && (
+                    <div
+                      className="absolute border-2 border-theme-lime rounded-[12px] shadow-[0_0_15px_rgba(159,232,112,0.3)] transition-all duration-300 pointer-events-none"
+                      style={{
+                        left: `${(results.box.x / results.box.original_w) * 100}%`,
+                        top: `${(results.box.y / results.box.original_h) * 100}%`,
+                        width: `${(results.box.w / results.box.original_w) * 100}%`,
+                        height: `${(results.box.h / results.box.original_h) * 100}%`,
+                      }}
+                    >
+                      <span className="absolute -top-6 left-0 text-theme-lime font-mono text-xs whitespace-nowrap px-1.5 py-0.5 font-semibold">
+                        • face detected
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
-              <div className="absolute bottom-4 z-10 flex space-x-2">
+              <div className="flex-shrink-0 flex space-x-2">
                 <button onClick={handleAnalyze} disabled={isAnalyzing} className={`px-6 py-2 rounded-md font-semibold text-sm transition ${isAnalyzing ? 'bg-[#2A2B27] text-gray-400 cursor-not-allowed' : 'bg-white text-black hover:bg-gray-200'}`}>
                   {isAnalyzing ? "Analyzing..." : "Analyze Face"}
                 </button>
               </div>
             </div>
           )}
+          {!imagePreview && !isWebcamActive && (
+            <div className="flex flex-col items-center justify-center bg-[#11120F] border border-dashed border-[#2A2B27] rounded-xl w-full h-full p-6 text-center">
+              <p className="text-gray-500 font-mono text-sm">no image or camera active</p>
+              <p className="text-gray-600 font-mono text-xs mt-2">
+                upload a photo or open camera to start scanning
+              </p>
+            </div>
+          )}
         </div>
 
         {/* Right Side: Results Panel */}
-        <div className="w-1/2 h-full">
+        <div className="w-full lg:w-1/2 min-h-[360px] lg:h-full">
           {results ? (
             results.error ? (
               <div className="bg-[#11120F] p-6 rounded-xl shadow-2xl w-full border border-theme-rust h-full flex flex-col justify-center items-center text-center px-10">

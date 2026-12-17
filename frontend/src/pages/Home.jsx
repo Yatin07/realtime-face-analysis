@@ -28,22 +28,36 @@ function Home() {
   const lastFaceDetectedRef = useRef(false);
   const lastLiveErrorAtRef = useRef(0);
   const objectUrlRef = useRef(null);
+  const activeAbortControllerRef = useRef(null);
+  const scanSessionRef = useRef(0);
 
   useEffect(() => {
     isLiveModeRef.current = isLiveMode;
   }, [isLiveMode]);
 
+  const abortActiveRequest = useCallback(() => {
+    scanSessionRef.current += 1;
+    if (activeAbortControllerRef.current) {
+      activeAbortControllerRef.current.abort();
+      activeAbortControllerRef.current = null;
+    }
+    isLiveRequestInFlightRef.current = false;
+    setIsAnalyzing(false);
+  }, []);
+
   useEffect(() => {
     return () => {
+      abortActiveRequest();
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
       }
     };
-  }, []);
+  }, [abortActiveRequest]);
 
   const handleImageUpload = (event) => {
-    const file = event.target.files[0];
+    const file = event.target.files?.[0];
     if (file) {
+      abortActiveRequest();
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
       }
@@ -54,7 +68,10 @@ function Home() {
       setResults(null);
       setIsWebcamActive(false);
       setIsLiveMode(false);
+      setShowAllAttributes(false);
     }
+    // Allow re-uploading the same file consecutively
+    event.target.value = "";
   };
 
   const base64ToFile = (base64String, filename) => {
@@ -99,10 +116,15 @@ function Home() {
     const imageSrc = webcamRef.current?.getScreenshot();
     if (!imageSrc) return;
 
+    const captureSession = scanSessionRef.current;
+
     // Create an image element to mirror it horizontally
     // so it matches what the user sees in the mirrored webcam feed
     const img = new Image();
     img.onload = () => {
+      // Ignore if user already closed camera or uploaded another image while decoding
+      if (captureSession !== scanSessionRef.current) return;
+
       const canvas = document.createElement("canvas");
       canvas.width = img.width;
       canvas.height = img.height;
@@ -115,6 +137,7 @@ function Home() {
 
       const mirroredSrc = canvas.toDataURL("image/jpeg");
 
+      abortActiveRequest();
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
         objectUrlRef.current = null;
@@ -125,9 +148,10 @@ function Home() {
       setIsWebcamActive(false);
       setIsLiveMode(false); // Stop the animation loop!
       setResults(null);
+      setShowAllAttributes(false);
     };
     img.src = imageSrc;
-  }, [webcamRef]);
+  }, [abortActiveRequest]);
 
   const getAnalyzeErrorMessage = (error) => {
     if (error.response?.data?.error) {
@@ -141,7 +165,11 @@ function Home() {
 
   // Standard Manual Analysis (For Uploads / Single Photos)
   const handleAnalyze = async () => {
-    if (!selectedFile) return;
+    if (!selectedFile || isAnalyzing) return;
+    abortActiveRequest();
+    const requestSession = scanSessionRef.current;
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
     setIsAnalyzing(true);
 
     const formData = new FormData();
@@ -151,22 +179,37 @@ function Home() {
       const response = await axios.post(`${API_URL}/analyze`, formData, {
         headers: { "Content-Type": "multipart/form-data" },
         timeout: 90000,
+        signal: controller.signal,
       });
-      setResults(response.data);
+      if (requestSession === scanSessionRef.current) {
+        setResults(response.data);
+      }
     } catch (error) {
+      if (axios.isCancel(error) || error.name === "CanceledError") return;
       console.error("Error analyzing:", error);
-      setResults({ error: getAnalyzeErrorMessage(error) });
+      if (requestSession === scanSessionRef.current) {
+        setResults({ error: getAnalyzeErrorMessage(error) });
+      }
     } finally {
-      setIsAnalyzing(false);
+      if (activeAbortControllerRef.current === controller) {
+        activeAbortControllerRef.current = null;
+      }
+      if (requestSession === scanSessionRef.current) {
+        setIsAnalyzing(false);
+      }
     }
   };
 
   // Silent Analysis function for the Live Loop
   const performLiveAnalysis = useCallback(async (imageSrc) => {
-    if (isLiveRequestInFlightRef.current) return;
+    if (isLiveRequestInFlightRef.current || !isLiveModeRef.current) return;
     if (Date.now() - lastLiveErrorAtRef.current < 4000) return;
 
+    const requestSession = scanSessionRef.current;
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
     isLiveRequestInFlightRef.current = true;
+
     const file = base64ToFile(imageSrc, 'live_frame.jpg');
     const formData = new FormData();
     formData.append("file", file);
@@ -175,17 +218,22 @@ function Home() {
       const response = await axios.post(`${API_URL}/analyze`, formData, {
         headers: { "Content-Type": "multipart/form-data" },
         timeout: 90000,
+        signal: controller.signal,
       });
-      if (isLiveModeRef.current) {
+      if (isLiveModeRef.current && requestSession === scanSessionRef.current) {
         setResults(response.data);
       }
     } catch (error) {
+      if (axios.isCancel(error) || error.name === "CanceledError") return;
       console.error("Live analysis failed:", error);
       lastLiveErrorAtRef.current = Date.now();
-      if (isLiveModeRef.current) {
+      if (isLiveModeRef.current && requestSession === scanSessionRef.current) {
         setResults({ error: getAnalyzeErrorMessage(error) });
       }
     } finally {
+      if (activeAbortControllerRef.current === controller) {
+        activeAbortControllerRef.current = null;
+      }
       isLiveRequestInFlightRef.current = false;
     }
   }, []);
@@ -194,6 +242,7 @@ function Home() {
   useEffect(() => {
     if (isLiveMode) {
       console.log("Starting Live Scanner...");
+      lastLiveErrorAtRef.current = 0;
       let lastVideoTime = -1;
 
       // --- THE FAST LOOP: In-Browser Drawing ---
@@ -257,6 +306,7 @@ function Home() {
       // Stop all loops if Live Mode is turned off
       if (liveIntervalRef.current) clearInterval(liveIntervalRef.current);
       if (requestRef.current) cancelAnimationFrame(requestRef.current);
+      lastLiveErrorAtRef.current = 0;
       lastFaceDetectedRef.current = false;
       setIsFaceDetected(false);
       // Clear the canvas
@@ -271,6 +321,28 @@ function Home() {
       if (requestRef.current) cancelAnimationFrame(requestRef.current);
     }
   }, [isLiveMode, performLiveAnalysis]);
+
+  const handleToggleCamera = () => {
+    const newActiveState = !isWebcamActive;
+    abortActiveRequest();
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    setImagePreview(null);
+    setSelectedFile(null);
+    setResults(null);
+    setShowAllAttributes(false);
+    setIsWebcamActive(newActiveState);
+    setIsLiveMode(newActiveState);
+  };
+
+  const handleWebcamError = useCallback(() => {
+    abortActiveRequest();
+    setIsLiveMode(false);
+    setIsWebcamActive(false);
+    setResults({ error: "Camera access denied or no webcam found. Check browser permissions." });
+  }, [abortActiveRequest]);
 
   return (
     <div className="flex flex-col items-center p-10 font-sans">
@@ -289,12 +361,7 @@ function Home() {
             <input type="file" className="hidden" accept="image/*" onChange={handleImageUpload} />
           </label>
           <button
-            onClick={() => {
-              const newActiveState = !isWebcamActive;
-              setIsWebcamActive(newActiveState);
-              setIsLiveMode(newActiveState); // Auto-start scanning!
-              setResults(null);
-            }}
+            onClick={handleToggleCamera}
             className={`px-5 py-2.5 rounded-md transition font-semibold flex items-center space-x-2 text-sm ${isWebcamActive ? 'bg-[#2A2B27] text-white border border-[#444] hover:bg-[#333]' : 'bg-transparent border border-theme-secondaryBorder text-gray-200 hover:text-white hover:bg-[#2A2B27]'}`}
           >
             <Camera size={18} />
@@ -331,13 +398,14 @@ function Home() {
                 crop +35%/+25%
               </div>
 
-              <div className="relative flex-grow w-full flex items-center justify-center bg-black overflow-hidden">
+              <div className="relative flex-grow w-full flex items-center justify-center bg-black overflow-hidden min-h-0">
                 {/* The inner div perfectly hugs the video's natural aspect ratio */}
                 <div className="relative w-full">
                   <Webcam
                     audio={false}
                     ref={webcamRef}
                     screenshotFormat="image/jpeg"
+                    onUserMediaError={handleWebcamError}
                     style={{ transform: 'scaleX(-1)' }}
                     className="block w-full h-auto opacity-80"
                     videoConstraints={{ facingMode: "user" }}
@@ -350,7 +418,7 @@ function Home() {
               </div>
 
               {/* Bottom Info Strip */}
-              <div className="w-full bg-[#0A0B09] px-4 py-3 border-t border-[#2A2B27] flex justify-between items-center absolute bottom-0 z-10">
+              <div className="w-full bg-[#0A0B09] px-4 py-3 border-t border-[#2A2B27] flex justify-between items-center flex-shrink-0">
                 <span className="text-gray-500 font-mono text-xs">
                   {results && results.inference_time
                     ? `inference ${results.inference_time} • 160x160 tensor`
@@ -381,7 +449,7 @@ function Home() {
                         height: `${(results.box.h / results.box.original_h) * 100}%`,
                       }}
                     >
-                      <span className="absolute -top-6 left-0 text-theme-lime font-mono text-xs whitespace-nowrap px-1.5 py-0.5 font-semibold">
+                      <span className="absolute top-1.5 left-1.5 bg-[#0A0B09]/85 rounded text-theme-lime font-mono text-xs whitespace-nowrap px-1.5 py-0.5 font-semibold">
                         • face detected
                       </span>
                     </div>
@@ -412,7 +480,9 @@ function Home() {
               <div className="bg-[#11120F] p-6 rounded-xl shadow-2xl w-full border border-theme-rust h-full flex flex-col justify-center items-center text-center px-10">
                 <div className="w-3 h-3 rounded-full bg-theme-rust animate-pulse mb-4"></div>
                 <p className="text-theme-rust font-mono text-sm">{results.error}</p>
-                <p className="text-gray-500 font-mono text-xs mt-2">Try uploading an image with a clearer face.</p>
+                {results.error.toLowerCase().includes("face") && !isWebcamActive && (
+                  <p className="text-gray-500 font-mono text-xs mt-2">Try uploading an image with a clearer face.</p>
+                )}
               </div>
             ) : (
               <div className="bg-[#11120F] p-6 rounded-xl shadow-2xl w-full border border-[#2A2B27] h-full flex flex-col">
@@ -425,7 +495,7 @@ function Home() {
                   {results.results
                     .slice(0, showAllAttributes ? results.results.length : 5)
                     .sort((a, b) => a.name === 'Blurry' ? 1 : b.name === 'Blurry' ? -1 : 0)
-                    .map((attribute, index) => {
+                    .map((attribute) => {
                       const isBlurry = attribute.name === 'Blurry';
                       let barColor = 'bg-theme-lime';
                       let textColor = 'text-theme-lime';
@@ -439,7 +509,7 @@ function Home() {
                       }
 
                       return (
-                        <div key={index} className={`flex flex-col mb-5 ${isBlurry ? 'opacity-80' : ''}`}>
+                        <div key={attribute.name} className={`flex flex-col mb-5 ${isBlurry ? 'opacity-80' : ''}`}>
                           <div className="flex justify-between mb-1 text-sm tracking-wide">
                             <span className="text-gray-400 font-normal">{attribute.name}</span>
                             <span className={`${textColor} font-mono font-medium`}>{attribute.confidence}%</span>

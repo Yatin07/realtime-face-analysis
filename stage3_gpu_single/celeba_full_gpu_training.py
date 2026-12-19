@@ -112,8 +112,7 @@ def load_dataframes():
     
     # Load partition file
     print('[DATA] Loading partition file...')
-    splits = pd.read_csv(PARTITION_PATH, sep=' ', header=None,
-                         names=['image_id', 'split'])
+    splits = pd.read_csv(PARTITION_PATH, sep=' ', header=None,names=['image_id', 'split'])
     
     # Merge
     df = splits.merge(attr, on='image_id')
